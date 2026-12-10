@@ -58,6 +58,7 @@ var Method = {
   principalChanged: "rim.principal.changed",
   principalsRemapped: "rim.principals.remapped",
   commandExecute: "rim.command.execute",
+  runCommand: "rim.command.execute",
   log: "rim.log",
   settingsGet: "rim.settings.get",
   settingsChanged: "rim.settings.changed"
@@ -351,6 +352,7 @@ function samePrincipal(a, b) {
 // node_modules/@rim-platform/plugin-sdk/dist/plugin.js
 var SUPPORTED_VERSIONS = Object.freeze([PROTOCOL_VERSION]);
 var DEFAULT_REQUEST_TIMEOUT_MS = 3e4;
+var RUN_COMMAND_TIMEOUT_MS = 13e4;
 var UPDATE_PANEL_METHOD = "rim.ui.update_panel";
 var STORAGE_GET_METHOD = "rim.storage.get";
 var STORAGE_SET_METHOD = "rim.storage.set";
@@ -674,20 +676,21 @@ var Session = class {
     const settings = Object.freeze({ ...values });
     void this.callHook("onSettingsChanged", () => this.definition.onSettingsChanged?.(settings, this.host));
   }
-  request(method, params) {
+  request(method, params, timeoutMs) {
     if (this.closed || this.stopping || !this.ready) {
       const message = this.ready ? "the connection to the host is closing" : "the handshake has not finished";
       return Promise.reject(new HostRequestError(method, { code: ErrorCode.INTERNAL_ERROR, message }));
     }
     const id = this.nextRequestId++;
+    const waitMs = timeoutMs ?? this.requestTimeoutMs;
     return new Promise((resolvePromise, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
         reject(new HostRequestError(method, {
           code: ErrorCode.INTERNAL_ERROR,
-          message: `the host did not answer within ${this.requestTimeoutMs} ms`
+          message: `the host did not answer within ${waitMs} ms`
         }));
-      }, this.requestTimeoutMs);
+      }, waitMs);
       this.pending.set(id, { method, resolve: resolvePromise, reject, timer });
       try {
         this.write({ jsonrpc: "2.0", id, method, params });
@@ -770,6 +773,28 @@ var Session = class {
           body,
           ...options
         })
+      }),
+      commands: Object.freeze({
+        execute: async (commandId, args = {}) => {
+          if (typeof commandId !== "string" || commandId === "") {
+            throw new TypeError("commands.execute: commandId must be a non-empty string");
+          }
+          if (!isRecord(args)) {
+            throw new TypeError("commands.execute: args must be an object");
+          }
+          const result = await session.request(Method.runCommand, { commandId, args }, Math.max(session.requestTimeoutMs, RUN_COMMAND_TIMEOUT_MS));
+          if (!isRecord(result) || !["success", "error", "refused"].includes(String(result.status))) {
+            throw new HostRequestError(Method.runCommand, {
+              code: ErrorCode.INTERNAL_ERROR,
+              message: "the host answered without a run status"
+            });
+          }
+          return Object.freeze({
+            status: result.status,
+            ...typeof result.code === "string" ? { code: result.code } : {},
+            ...typeof result.message === "string" ? { message: result.message } : {}
+          });
+        }
       }),
       panels: Object.freeze({
         set: (panelId, state) => session.updatePanel(panelId, state, false),
